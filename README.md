@@ -1,89 +1,133 @@
-# Trabajo Práctico - Coordinación
+# Distributed Top-K Pipeline
 
-## Introducción
+Sistema distribuido que calcula, para cada cliente, el top de frutas por cantidad total a partir de un stock de pares (fruta, cantidad). Atiende a múltiples clientes en simultáneo y escala agregando réplicas en las etapas de suma y agregación. El problema central es de **coordinación**: que cada etapa sepa cuándo terminó la ingesta de un cliente cuando el trabajo está repartido entre varias réplicas.
 
-En este trabajo se busca familiarizar a los estudiantes con los desafíos de la coordinación del trabajo y el control de la complejidad en sistemas distribuidos. Para tal fin se provee un esqueleto de un sistema de control de stock de una verdulería y un conjunto de escenarios de prueba de creciente grado de complejidad, abstracción y distribución, que demandarán mayor sofisticación en la comunicación de las partes involucradas.
+Está implementado en Go, con RabbitMQ como broker y un middleware propio sobre colas y exchanges.
 
-## Condiciones de Entrega
+Nació como trabajo práctico de Sistemas Distribuidos (FIUBA, 75.74) sobre un esqueleto provisto por la cátedra.
 
-El código de este repositorio se agrupa en dos carpetas, una para Python y otra para Golang. Los estudiantes deberán elegir **sólo uno** de estos lenguajes y realizar una implementación que funcione correctamente ante cambios en la multiplicidad de los controles (archivo de docker compose), los archivos de entrada y las implementaciones de las funciones de Suma y Comparación del `FruitItem`.
+## Arquitectura
 
-![ ](./imgs/mutabilidad.jpg  "Mutabilidad de Elementos")
-*Fig. 2: Elementos mutables e inmutables*
+```
+Cliente ──TCP──► Gateway ──► input_queue ──► Sum × N ──hash(fruta, cliente)──► Aggregation × M ──► Join ──► Gateway ──► Cliente
+                                  ▲               │
+                                  └── EOF ────────┘  (reinyección)
+```
 
-A modo de referencia, en la *Figura 2* se marcan en tonos oscuros los elementos que los estudiantes no deben alterar y en tonos claros aquellos sobre los que tienen libertad de decisión.
-Al momento de la evaluación y ejecución de las pruebas se **descartarán** o **reemplazarán** :
+![Arquitectura implementada](imgs/arquitectura_coordinacion.svg)
 
-- Los archivos de entrada de la carpeta `datasets`.
-- El archivo docker compose principal y los de la carpeta `scenarios`.
-- Todos los archivos Dockerfile.
-- Todo el código del cliente.
-- Todo el código del gateway, salvo `message_handler`.
-- La implementación del protocolo de comunicación externo y `FruitItem`.
+- **Gateway:** punto de entrada y salida. Asigna un `clientId` por conexión y traduce el protocolo externo al interno.
+- **Sum:** consume `input_queue` como working queue y suma las cantidades por fruta y por cliente usando `FruitItem`, sin asumir cómo está implementada la suma.
+- **Aggregation:** cada réplica recibe un subconjunto disjunto de frutas, así que su top parcial es correcto para esas frutas.
+- **Join:** junta los M tops parciales de un cliente, ordena, corta en `TOP_SIZE` y devuelve el resultado al Gateway.
 
-Se proveen escenarios de prueba en la carpeta `scenarios` en conjunto con un script de validación (ver `make switch`y `make test` en la sección Ejecución). La solución final deberá contemplar la totalidad de los escenarios. El incumplimiento de las pruebas es condición de desaprobación, pero su cumplimiento no es suficiente para la aprobación. Se pide a los alumnos leer atentamente el enunciado y **tener en cuenta** los criterios de corrección informados [en el campus](https://campusgrado.fi.uba.ar/mod/page/view.php?id=73393).
+Entre Sum y Aggregation hay un exchange direct: cada Aggregator tiene su routing key (`aggregation_{ID}`) y su propia cola.
 
-Redactar un breve informe en el archivo `INFORME.md` explicando la forma en que se coordinan las instancias de Sum y Aggregation, así como el modo en el que el sistema escala respecto a los clientes, grándes volúmens de datos y la cantidad de controles.
+## Protocolo interno
 
-La entrega consiste en el enlace al último commit que se haya enviado, por ejemplo:
-[https://github.com/7574-sistemas-distribuidos/tp-coordinacion/commit/6de10feffc3464194fc87536266f70ae1cb73fac](https://github.com/7574-sistemas-distribuidos/tp-coordinacion/commit/6de10feffc3464194fc87536266f70ae1cb73fac)
+Cada mensaje es un byte de opcode seguido de un JSON:
 
-## Descripción del sistema objetivo
+| Opcode | Mensaje | Campos |
+|---|---|---|
+| `D` | DataMessage | `ClientId`, `Records` |
+| `E` | EOFMessage | `ClientId`, `SeenBy` |
 
-![ ](./imgs/diagrama_de_robustez.jpg  "Diagrama de Robustez")
-*Fig. 1: Diagrama de Robustez*
+Separar datos de fin de ingesta por opcode evita confundir un top parcial vacío con un EOF.
 
-### Client
+## Coordinación
 
-Lee un archivo de entrada y envía por TCP/IP pares (fruta, cantidad) al sistema.
-Cuando finaliza el envío de datos, aguarda un top de pares (fruta, cantidad) y vuelca el resultado en un archivo de salida csv.
-El criterio y tamaño del top dependen de la configuración del sistema. Por defecto se trata de un top 3 de frutas de acuerdo a la cantidad total almacenada.
+### Multiplexación de clientes
 
-### Gateway
+Todo el estado de los nodos se indexa por `clientId` y se borra cuando ese cliente cierra. Varios clientes se procesan en paralelo sin mezclarse y la memoria no crece con la cantidad de clientes atendidos en el tiempo.
 
-Es el punto de entrada y salida del sistema. Intercambia mensajes con los clientes y las colas internas utilizando distintos protocolos.
+### Fin de ingesta entre réplicas de Sum
 
-### Sum
- 
-Recibe pares  (fruta, cantidad) y aplica la función Suma de la clase `FruitItem`. Por defecto esa suma es la canónica para los números enteros, ej:
+Como `input_queue` reparte los mensajes, el EOF de un cliente le llega a **un solo** Sum, pero todos pueden tener sumas parciales de ese cliente y cada Aggregator necesita el aviso de todos.
 
-`("manzana", 5) + ("manzana", 8) = ("manzana", 13)`
+La solución implementada reinyecta el EOF en la misma `input_queue`, marcando qué réplicas ya lo procesaron:
 
-Pero su implementación podría modificarse.
-Cuando se detecta el final de la ingesta de datos envía los pares (fruta, cantidad) totales a los Aggregators.
+```
+Sum k recibe E{ClientId: c, SeenBy}:
+    si k ∈ SeenBy → lo reencola sin cambios
+    si no         → flush de c a los Aggregators, SeenBy += k
+                    y, si faltan Sums, lo reencola
+```
 
-### Aggregator
+### Particionado Sum → Aggregation
 
-Consolida los datos de las distintas instancias de Sum.
-Cuando se detecta el final de la ingesta, se calcula un top parcial y se envía esa información al Joiner.
+- Cada fruta de un cliente va a un único Aggregator: `(fnv32a(fruta) + clientId) mod M`. Sumar el `clientId` evita que, si el reparto por fruta queda desparejo, el Aggregator más cargado sea siempre el mismo.
+- Por cliente, cada Sum manda a cada Aggregator como mucho un `D` con todas sus frutas y un `E`.
+- El EOF va a todos los Aggregators: un Sum no sabe a cuáles les mandaron frutas los demás, y un Aggregator sin frutas igual tiene que emitir su top.
 
-### Joiner
+### Cierre en Aggregation y Join
 
-Recibe tops parciales de las instancias del Aggregator.
-Cuando se detecta el final de la ingesta, se envía el top final hacia el gateway para ser entregado al cliente.
+- **Aggregation** cuenta EOFs por cliente; con `SUM_AMOUNT` arma el top parcial y libera el estado. El top parcial hace de EOF, así que no manda uno aparte.
+- **Join** cuenta tops parciales; con `AGGREGATION_AMOUNT` arma el top final.
 
-## Limitaciones del esqueleto provisto
+## Decisiones y trade-offs
 
-La implementación base respeta la división de responsabilidades de los distintos controles y hace uso de la clase `FruitItem` como un elemento opaco, sin asumir la implementación de las funciones de Suma y Comparación.
+### EOF reinyectado en la cola de datos (implementado)
 
-No obstante, esta implementación no cubre los objetivos buscados tal y como es presentada. Entre sus falencias puede destactarse que:
+**A favor**
+- Datos y control viajan por el mismo canal: cuando un Sum ve el EOF reinyectado, todos los registros del cliente ya fueron encolados antes. No hay carrera entre dato y aviso.
+- No requiere cambios en Aggregation ni un canal de control aparte.
 
- - No se implementa la interfaz del middleware. 
- - No se dividen los flujos de datos de los clientes más allá del Gateway, por lo que no se es capaz de resolver múltiples consultas concurrentemente.
- - No se implementan mecanismos de sincronización que permitan escalar los controles Sum y Aggregator. En particular:
-   - No se puede escalar respecto a grandes volúmenes de datos transmitidos desde los clientes.
-   - Las instancias de Sum se dividen el trabajo, pero solo una de ellas recibe la notificación de finalización en la ingesta de datos.
-   - Las instancias de Sum realizan _broadcast_ a todas las instancias de Aggregator, en lugar de agrupar los datos por algún criterio y evitar procesamiento redundante.
-  - No se maneja la señal SIGTERM, con la salvedad de los clientes y el Gateway.
+**En contra**
+- Nada garantiza que el siguiente Sum en recibir el EOF sea uno de los que faltan: el EOF puede rebotar varias veces entre réplicas que ya lo vieron.
+- Depende de `prefetch = 1` para que los rebotes no se acumulen; con prefetch mayor, o con más réplicas, la cantidad de reinyecciones crece y el diseño se degrada.
+
+### Alternativa descartada: broadcast del EOF por un exchange de control
+
+El aviso viaja por un canal distinto al de los datos y puede llegar antes que un dato ya entregado pero no procesado. Mitigarlo exige esperar el prefetch y poner un timeout, con lo que la correctitud queda atada a configurar bien dos parámetros.
+
+### Propuesta: cierre por conteo
+
+![Propuesta con conteo](imgs/arquitectura_propuesta_conteo.svg)
+
+El Gateway adjunta al EOF el total de registros del cliente. Cada Sum, al cerrar, envía a cada Aggregator su parcial y cuántos registros procesó. Si después le llega un dato tardío de un cliente ya cerrado, lo manda y reenvía el conteo actualizado. Cada Aggregator cierra solo cuando la suma de conteos coincide con el total, así que espera a los tardíos sin depender del orden de llegada ni del prefetch. Es la mejora que haría primero.
+
+## Escalabilidad
+
+- **Clientes:** el estado es por cliente y se libera al terminar.
+- **Volumen de datos:** el tráfico Sum → Aggregation crece con la cantidad de frutas distintas por cliente, no con la cantidad de registros, porque cada Sum agrega localmente antes de enviar.
+- **Réplicas:** los Sums escalan por working queue y los Aggregators por partición de hash. El control por cliente es O(N × M) EOFs más al menos N reinyecciones y M tops. La reinyección es el cuello de botella: con más Sums, más rebotes del EOF.
+
+## Middleware y shutdown
+
+- `StartConsuming` es bloqueante y guarda el id del consumer bajo un mutex, así un `StopConsuming` concurrente (un SIGTERM durante el arranque) siempre encuentra qué cancelar.
+- Se distingue un stop (canal abierto, devuelve `nil`) de una pérdida de conexión (`ErrMessageMiddlewareDisconnected`).
+- Ante SIGTERM cada nodo deja de consumir, termina el mensaje en curso (incluido un envío de Sum a mitad de camino), cierra sus middlewares y sale con 0, o con 1 si hubo error.
+
+## Limitaciones conocidas
+
+- La terminación del EOF reinyectado no tiene una cota: depende de cómo RabbitMQ reparta los reenvíos.
+- Sin tolerancia a fallos: si un nodo cae, el estado en memoria de los clientes en curso se pierde.
+- Sum mantiene un middleware por Aggregator porque `Send` publica a todas las keys; un `SendTo(key, msg)` permitiría usar uno solo.
 
 ## Ejecución
 
-`make up` : Inicia los contenedores del sistema y comienza a seguir los logs de todos ellos en un solo flujo de salida.
+| Comando | Qué hace |
+|---|---|
+| `make switch` | Elige uno de los escenarios provistos como `docker-compose.yaml` |
+| `make up` | Levanta el sistema y sigue los logs |
+| `make test` | Levanta el sistema, espera a los clientes, compara contra una ejecución serial y lo baja |
+| `make down` | Detiene los contenedores y libera recursos |
 
-`make down`:   Detiene los contenedores y libera los recursos asociados.
+| Escenario | Configuración |
+|---|---|
+| 1 | Un cliente, una réplica de cada nodo |
+| 2 | Múltiples clientes, una réplica de cada nodo |
+| 3 | Múltiples clientes, Sum replicado, un Aggregation |
+| 4 | Múltiples clientes, múltiples réplicas |
+| 5 | Múltiples clientes, múltiples réplicas, nombres al azar |
 
-`make logs`: Sigue los logs de todos los contenedores en un solo flujo de salida.
+## Estructura
 
-`make test`: Inicia los contenedores del sistema, espera a que los clientes finalicen, compara los resultados con una ejecución serial y detiene los contenederes.
-
-`make switch`: Permite alternar rápidamente entre los archivos de docker compose de los distintos escenarios provistos.
+```
+src/
+  common/         middleware, protocolo externo e interno, FruitItem, shutdown
+  gateway/ sum/ aggregation/ join/ client/
+scenarios/        docker compose de los escenarios 1–5
+datasets/         archivos de entrada de los clientes
+verify_output.go  compara la salida contra una ejecución serial
+```
